@@ -1,4 +1,3 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
 import {
   AdapterError,
   extractCard,
@@ -50,6 +49,22 @@ const DEFAULT_API_VERSION = "v25.0";
 
 /** Maximum message length for WhatsApp Cloud API */
 const WHATSAPP_MESSAGE_LIMIT = 4096;
+
+/** Prefix Meta uses on the X-Hub-Signature-256 header value */
+const HMAC_SIGNATURE_PREFIX = "sha256=";
+
+/** Validates the hex portion of an incoming webhook signature */
+const HEX_SIGNATURE_PATTERN = /^[\da-f]+$/i;
+
+/** Decode a hex string into an ArrayBuffer for Web Crypto signature comparison. */
+function hexToBuffer(hex: string): ArrayBuffer {
+  const buffer = new ArrayBuffer(hex.length / 2);
+  const bytes = new Uint8Array(buffer);
+  for (let index = 0; index < bytes.length; index++) {
+    bytes[index] = Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+  }
+  return buffer;
+}
 
 /**
  * Split text into chunks that fit within WhatsApp's message limit,
@@ -198,7 +213,7 @@ export class WhatsAppAdapter
 
     // Verify request signature (X-Hub-Signature-256 header)
     const signature = request.headers.get("x-hub-signature-256");
-    if (!this.verifySignature(body, signature)) {
+    if (!(await this.verifySignature(body, signature))) {
       return new Response("Invalid signature", { status: 401 });
     }
 
@@ -275,21 +290,38 @@ export class WhatsAppAdapter
    *
    * @see https://developers.facebook.com/docs/graph-api/webhooks/getting-started#verification-requests
    */
-  protected verifySignature(body: string, signature: string | null): boolean {
-    if (!signature) {
+  protected async verifySignature(
+    body: string,
+    signature: string | null
+  ): Promise<boolean> {
+    if (!signature?.startsWith(HMAC_SIGNATURE_PREFIX)) {
       return false;
     }
 
-    const expectedSignature = `sha256=${createHmac("sha256", this.appSecret).update(body).digest("hex")}`;
-
-    try {
-      return timingSafeEqual(
-        Buffer.from(signature),
-        Buffer.from(expectedSignature)
-      );
-    } catch {
+    const hex = signature.slice(HMAC_SIGNATURE_PREFIX.length);
+    if (
+      hex.length === 0 ||
+      hex.length % 2 !== 0 ||
+      !HEX_SIGNATURE_PATTERN.test(hex)
+    ) {
       return false;
     }
+
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle) {
+      throw new Error("Web Crypto is not available in this runtime");
+    }
+
+    const encoder = new TextEncoder();
+    const key = await subtle.importKey(
+      "raw",
+      encoder.encode(this.appSecret),
+      { hash: "SHA-256", name: "HMAC" },
+      false,
+      ["verify"]
+    );
+
+    return subtle.verify("HMAC", key, hexToBuffer(hex), encoder.encode(body));
   }
 
   /**
